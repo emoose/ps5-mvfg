@@ -71,6 +71,7 @@ enum
     IT_UPSCALE, /* the main page: -> the upscaling page */
     IT_UPSCALER, /* upscaling: the upscaler the game uses (MD_UPS_*) */
     IT_ANTILAG,  /* tuning: Anti-Lag 2-style pre-input pacer (/data/ps5-fg-antilag) */
+    IT_TIMING,   /* tuning: each block right after its own frame, or a frame later (early.inc, /data/ps5-fg-late) */
     IT_COUNT
 };
 /* the rows' values (a row's last name, past the ones a press steps through, is shown only: switches set by hand that
@@ -206,6 +207,8 @@ static const md_item MD_IT[IT_COUNT] = {
     {"✦", "Upscaler", MD_UPS_PICK, {}, ""}, /* values and help: MD_UPS_NAMES / MD_UPS_HELP (md_page_set) */
     {"⚡", "Anti-Lag", 2, {"OFF", "ON"},
      "Paces controller input just before GPU/frame deadlines\n(-11 to -20 ms latency, no FPS drop). Applies at once."},
+    {"◷", "Frame timing", 2, {"EARLY", "LATE"},
+     "EARLY: one frame less lag. LATE: a frame of buffer that\nsmooths dips. MOTION and FSR3. Applies at once."},
 };
 /* the Render resolution row's values, the highest first: the row starts at the one the game launched with */
 static const char *const MD_RENDER_VALS[3] = {"1440P", "1080P", "720P"};
@@ -328,6 +331,8 @@ static void md_build_pages(const md_state &s)
         tuning[n++] = IT_FLOW;
     if (gen == GEN_LSFG && s.hdr)
         tuning[n++] = IT_LSFGHDR;
+    if (gen != GEN_LSFG) /* LSFG always runs a frame later */
+        tuning[n++] = IT_TIMING;
     tuning[n++] = IT_ANTILAG;
     tuning[n++] = IT_SAVE;
     md_page_set(0, MAIN, (int)(sizeof(MAIN) / sizeof(MAIN[0])), s);
