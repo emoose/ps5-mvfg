@@ -6,15 +6,16 @@
  * generators' analysis (motion, optical flow, the HUD check) never sees sharpened edges.
  *
  * Two ways, per block:
- *   - Sharpened once (2026-12-02; MOTION and FSR3 with 8-bit buffers): one dispatch, before the generator records -
- *     the ring's frame -> its picture. The generator's resolve then reads the two sharpened pictures instead of the
- *     ring's frames (its own descriptor sets over them: mvfg_post_sets / fsr3_post_sets), so the generated frames are
- *     built from sharpened pixels and need no pass of their own. Before, a block ran five full-screen dispatches (the
- *     real frame, and each generated frame through a scratch image and back): about 2.5 fps of a PS5 Pro's 40 in
- *     MOTION (36.6 with the real frame's dispatch alone, 35.2 with all five, measured with the profiling switches).
- *   - As before (LSFG, the hybrid, 10-bit buffers): the real frame -> its picture, then each generated frame
- *     OutputView(g, target) -> the picture nobody reads now -> OutputView(g, target). That picture is slot r + 1:
- *     frame seq - 2's, whose presentation is over before this block may run.
+ *   - Sharpened once (2026-12-02; MOTION, and FSR3 with 8-bit buffers or its software 10-bit resolve): one dispatch,
+ *     before the generator records - the ring's frame -> its picture. The generator's resolve then reads the two
+ *     sharpened pictures instead of the ring's frames (its own descriptor sets over them: mvfg_post_sets /
+ *     fsr3_post_sets), so the generated frames are built from sharpened pixels and need no pass of their own. Before, a
+ *     block ran five full-screen dispatches (the real frame, and each generated frame through a scratch image and
+ *     back): about 2.5 fps of a PS5 Pro's 40 in MOTION (36.6 with the real frame's dispatch alone, 35.2 with all five,
+ *     measured with the profiling switches).
+ *   - As before (LSFG, FSR3 reading 10-bit through its 2_10_10_10 views): the real frame -> its picture, then each
+ *     generated frame OutputView(g, target) -> the picture nobody reads now -> OutputView(g, target). That picture is
+ *     slot r + 1: frame seq - 2's, whose presentation is over before this block may run.
  *   - Uses 0 ps5vk raw-view slots: temporarily clears lsfg_hdr's format-50 overrides while recording post dispatches
  *     and restores them right after, so post_rcas.comp always reads/writes exact raw 32-bit pixels (SDR or 2:10:10:10).
  *   - Degrades cleanly on OOM: tries 3 pictures (~96 MiB, sharpened-once capable), falls back to 2 pictures (~64 MiB,
@@ -469,6 +470,12 @@ static bool post_wanted(int ring_idx)
            g_fg_hdr_voted && !g_fg_copy && (g_lh_forced || g_fg_hdr_votes <= 0);
 }
 
+/* skip_rcas_hud reads mvfg.comp pass 7's answers (tags 3..15): pass 7 runs while this is true */
+static bool post_reads_hud(void)
+{
+    return g_post_ready && g_post_rcas != 0 && g_fg_hud_mask;
+}
+
 static post_push post_constants(uint64_t seq)
 {
     static const float kSharp[4] = {0.0f, 0.40f, 0.68f, 0.92f};
@@ -502,7 +509,14 @@ static int post_rcas_once(VkCommandBuffer cmd, uint64_t seq, int ring_idx, bool 
     (void)gen_fsr3;
 #endif
     const bool mv = gen_mvfg && g_fg_post_sets;
-    if (g_post_imgs < 3 || !post_wanted(ring_idx) || g_fg_hdr || g_lh_installed || FG_PROF(10) || (!fs && !mv))
+    /* 10-bit buffers: the pictures hold the packed words as written, which only a resolve that unpacks them itself can
+     * read - MOTION's, and FSR3's software one, not FSR3's 2_10_10_10 views (no raw-view slot is left for the pictures) */
+#if G6_FSR3
+    const bool packed_ok = !g_fg_hdr || !fs || !g_fsr3_hw_hdr;
+#else
+    const bool packed_ok = true;
+#endif
+    if (g_post_imgs < 3 || !post_wanted(ring_idx) || !packed_ok || g_lh_installed || FG_PROF(10) || (!fs && !mv))
         return -1;
     /* the count the generator's record is about to give this frame */
 #if G6_FSR3

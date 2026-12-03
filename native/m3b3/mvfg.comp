@@ -987,7 +987,13 @@ void main()
      * minimap was warped */
     /* phase 2: the exact UI masks for A and B (bit 9, and both slots hold their frames): the HUD rules are skipped */
     const bool exact = (pc.hud_mask & 512u) != 0u && masks_for(pc.seq) && masks_for(pc.seq - 1u);
+#ifdef FG_EXACT_ONLY
+    /* pass 14, this resolve without the HUD rules: used while the exact masks are on, so the rules' code and registers
+     * are not carried by every pixel (pass 6: 56 VGPRs, 7.9k instructions; this: 48, 2.1k - RADV, navi10) */
+    const uint hm = pc.hud_mask & ~(1u | 4u | 16u);
+#else
     const uint hm = exact ? (pc.hud_mask & ~(1u | 4u | 16u)) : pc.hud_mask;
+#endif
     const uint hud = tags.tag[3];
     const bool always = (hm & 17u) == 17u;
     /* r14: this block's answer or the block before's. Pass 7 writes the tag and the resolves read it in the same
@@ -1028,6 +1034,14 @@ void main()
         imageStore(outImg, p, texelFetch(frameB, p, 0));
         return;
     }
+#ifdef FG_EXACT_ONLY
+    if (!exact)
+    {
+        /* a slot without its mask (a block that did not run; its history restarts anyway): the nearer real frame */
+        imageStore(outImg, p, pc.t < 0.5 ? texelFetch(frameA, p, 0) : texelFetch(frameB, p, 0));
+        return;
+    }
+#endif
     const vec2 fsz = vec2(textureSize(frameA, 0));
     const ivec2 r = clamp(ivec2(vec2(p) / pc.s), ivec2(0), ivec2(pc.rw - 1u, pc.rh - 1u));
     const vec4 v = imageLoad(lvl0, r);
@@ -2454,7 +2468,16 @@ void main()
         uint core = 0u;
         for (int y = 0; y < 32; ++y)
             core += uint(bitCount(mword(bB, o.y + y, int(g.x))));
-        if (core >= 8u)
+        /* the compass and the minimap are screen-fixed whatever their contents do (the compass's letters slide in a
+         * turn and could fit the world's motion by chance): held, never MOVING - decided before any candidate is
+         * scored, as nothing below could change it */
+        const bool fixed_hud = (o.x + 32 > 1320 && o.x < 2520 && o.y < 170) || (o.x < 720 && o.y + 32 > 1720);
+        if (core >= 8u && fixed_hud)
+        {
+            state = TS_STILL;
+            atomicAdd(tags.tag[UIMO_TAG + 3u], 1u);
+        }
+        else if (core >= 8u)
         {
             const uint pop = window_pop(bB, o);
             const uint mis0 = misfit(bB, bA, o, vec2(0.0));
@@ -2463,9 +2486,6 @@ void main()
             bool tried = false;
             for (int k = 1; k <= 6; ++k) /* 6: the previous block's motion (zero if none) */
                 consider(bB, bA, o, k == 6 ? had_d : world_d(o, k), best, best_d, near_m, near_d, tried);
-            /* the compass and the minimap are screen-fixed whatever their contents do (the compass's letters slide
-             * in a turn and could fit the world's motion by chance): held, never MOVING */
-            const bool fixed_hud = (o.x + 32 > 1320 && o.x < 2520 && o.y < 170) || (o.x < 720 && o.y + 32 > 1720);
             /* behind an obstacle (2026-12-02, owner: a marker behind a wall juddered in fast turns): the world under the
              * tile is the obstacle's, near the camera and moving far faster than the place the marker belongs to - no
              * candidate fits. Only then (no candidate fits strictly, the world moves): (1) the two farthest of 24 points

@@ -351,7 +351,19 @@ void main()
     uint hudBits = tags.tag[3];
     /* the exact UI masks for A and B: then no HUD rule at all (hudOn off turns every box, panel and guess off) */
     const bool exact = (pc.flags & 4096u) != 0u && masks_for(pc.seq) && masks_for(pc.seq - 1u);
+#ifdef FI_EXACT_ONLY
+    /* passes 17 / 18, this resolve without the HUD rules: used while the exact masks are on, so the rules' code and
+     * registers are not carried by every pixel (RADV, navi10: 72 -> 44 VGPRs, 7.1k -> 2.4k instructions). A slot
+     * without its mask (a block that did not run; its history restarts anyway): the nearer real frame. */
+    if (!exact)
+    {
+        imageStore(outImg, o, t < 0.5 ? texelFetch(frameA, o, 0) : texelFetch(frameB, o, 0));
+        return;
+    }
+    const bool hudOn = false;
+#else
     bool hudOn = (pc.flags & 4u) != 0u && !exact;
+#endif
     bool hudExtra = (pc.flags & 32u) != 0u;
     bool hudAlways = (pc.flags & 64u) != 0u;
     bool hudFresh = hudOn && ((hudBits >> HUD_SHIFT) == (pc.seq & HUD_SEQ));

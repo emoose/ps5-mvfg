@@ -32,7 +32,7 @@
  * the generated frame showed A and B unwarped, blended - a band of double image (real frames, 11.60, 219 px/frame:
  * the band matched A unwarped). With 9 levels every hole gets the farthest motion around it. */
 #define FG_LEVELS 9
-#define FG_PASSES 14 /* 8 = the Guard (mvfg.comp, guard_dispatch below), 9 = the LSFG Guard (#153: head fix, HDR), 10 = the hole
+#define FG_PASSES 15 /* 14 = pass 6 without the HUD rules (while the exact UI masks are on), 8 = the Guard (mvfg.comp, guard_dispatch below), 9 = the LSFG Guard (#153: head fix, HDR), 10 = the hole
                      * motion check (#164), 11 = the UI mask (#138's 10, mvfg_uimask_pass), 12 = UI motion (#163's 11,
                      * mvfg_record), 13 = the same on FSR3's vectors (#163's 12, fsr3_record; its sets are FSR3's) */
 /* pass 7 half_ 1 (the HUD elements' votes): work groups of 64, one grid point per invocation (mvfg.comp, which has the
@@ -235,6 +235,8 @@ static uint32_t g_fg_bad_seen[2] = {}, g_fg_long_seen = 0, g_fg_bad_frames[2] = 
 static bool g_fg_bad_said[2] = {};
 static uint64_t g_fg_blocks = 0, g_fg_gen_blocks = 0, g_fg_switches = 0;
 static VkPipeline g_fg_pipe[FG_PASSES] = {};
+static bool g_fg_exact_ok = false; /* pass 14 was built */
+static bool post_reads_hud(void); /* post_rcas.inc: the sharpening reads pass 7's HUD answers */
 static VkPipelineLayout g_fg_playout[FG_PASSES] = {};
 static VkDescriptorSetLayout g_fg_dsl[FG_PASSES] = {};
 static VkDescriptorPool g_fg_pool = VK_NULL_HANDLE;
@@ -552,7 +554,10 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
                     fg_pass(device, 9, t6, 8) && fg_pass(device, 10, t8, 4) && fg_pass(device, 11, t11, 3) &&
                     fg_pass(device, 12, t12, 3) && fg_pass(device, 13, t13, 3);
 #endif
-    flog(L, "mvfg: 13 pipelines -> %s (%llu ms)\n", ok ? "ok" : "FAILED", (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull));
+    /* optional: without it every block takes pass 6 */
+    g_fg_exact_ok = ok && fg_pass(device, 14, t6, 8);
+    flog(L, "mvfg: 14 pipelines -> %s (%llu ms); the exact-mask resolve %s\n", ok ? "ok" : "FAILED",
+         (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull), g_fg_exact_ok ? "ok" : "FAILED (pass 6 instead)");
     if (!ok)
         return;
 
@@ -1986,8 +1991,10 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         if (!g_fg_test_nop8)
             fg_dispatch(cmd, 10, g_fg_set_hole[h], pc, pc.rw, pc.rh);
     }
-    /* pass 7: one invocation on the first resolve's set (its frames A and B) -> tags.tag[3] for both resolves */
-    if ((pc.hud_mask & 1u) && !FG_PROF(8))
+    /* pass 7: one invocation on the first resolve's set (its frames A and B) -> tags.tag[3] for both resolves. Not
+     * with the exact masks on (bit 9) and no sharpening: its answers feed only the HUD rules, which they replace, and
+     * the sharpening's HUD skip */
+    if ((pc.hud_mask & 1u) && (!(pc.hud_mask & 512u) || post_reads_hud()) && !FG_PROF(8))
     {
         /* twice: half_ 0 - one invocation: the votes' reset and, unless the boxes are always on (bit 4), the minimap /
          * compass check; half_ 1 - the HUD elements' votes, one grid point per invocation (FG_HUD_GROUPS groups) */
@@ -2008,11 +2015,13 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     }
     if (g_fg_test_noresolve)
         pc.hud_mask |= 8u;
+    /* with the exact masks on (bit 9), the resolve built without the HUD rules */
+    const int res_pass = (pc.hud_mask & 512u) && g_fg_exact_ok ? 14 : 6;
     for (uint32_t g = 0; g < gens; g++)
     {
         pc.t = g == 0 ? pc.t0 : pc.t1;
         pc.half_ = g;
-        fg_dispatch(cmd, 6, fg_resolve_set((uint32_t)(count % 3), g, target & 1u), pc, FG_OW, FG_OH);
+        fg_dispatch(cmd, res_pass, fg_resolve_set((uint32_t)(count % 3), g, target & 1u), pc, FG_OW, FG_OH);
     }
     /* the Guard after the resolves (its scratch is the keys buffer: the resolves have read it, pass 1 clears it again) */
     if (!g_fg_test_noresolve)

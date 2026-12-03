@@ -39,7 +39,9 @@ enum
     FSR3_P_MV_DOWN4 = 14,
     FSR3_P_FI_RESOLVE_HW = 15,
     FSR3_P_FI_RESOLVE_SW = 16,
-    FSR3_PASSES = 17
+    FSR3_P_FI_RESOLVE_HW_EXACT = 17, /* 15 / 16 without the HUD rules: while the exact UI masks are on */
+    FSR3_P_FI_RESOLVE_SW_EXACT = 18,
+    FSR3_PASSES = 19
 };
 
 struct fsr3_push
@@ -68,6 +70,7 @@ static uint64_t g_fsr3_last_seq = ~0ull;
 static uint64_t g_fsr3_blocks = 0, g_fsr3_gen_blocks = 0, g_fsr3_switches = 0;
 
 static VkPipeline g_fsr3_pipe[FSR3_PASSES] = {};
+static bool g_fsr3_exact_ok = false; /* passes 17 / 18 were built */
 static VkPipelineLayout g_fsr3_playout[FSR3_PASSES] = {};
 static VkDescriptorSetLayout g_fsr3_dsl[FSR3_PASSES] = {};
 static VkDescriptorPool g_fsr3_pool = VK_NULL_HANDLE;
@@ -258,8 +261,12 @@ static void fsr3_init(VkDevice device, VmaAllocator allocator)
         fsr3_pass(device, FSR3_P_MV_DOWN4, t_mv_down4, 5) &&
         fsr3_pass(device, FSR3_P_FI_RESOLVE_HW, t_fi_resolve, 9) &&
         fsr3_pass(device, FSR3_P_FI_RESOLVE_SW, t_fi_resolve, 9);
-    flog(L, "fsr3: %d FSR 3.1 (OF + Fast Tiled FI HW/SW) pipelines -> OF %s, FI %s (%llu ms)\n",
-         FSR3_PASSES, ok_of ? "ok" : "FAILED", ok_fi ? "ok" : "FAILED",
+    /* optional: without them every block takes 15 / 16 */
+    const bool ok_exact = ok_fi && fsr3_pass(device, FSR3_P_FI_RESOLVE_HW_EXACT, t_fi_resolve, 9) &&
+                          fsr3_pass(device, FSR3_P_FI_RESOLVE_SW_EXACT, t_fi_resolve, 9);
+    g_fsr3_exact_ok = ok_exact;
+    flog(L, "fsr3: %d FSR 3.1 (OF + Fast Tiled FI HW/SW) pipelines -> OF %s, FI %s, exact-mask resolves %s (%llu ms)\n",
+         FSR3_PASSES, ok_of ? "ok" : "FAILED", ok_fi ? "ok" : "FAILED", ok_exact ? "ok" : "FAILED (the full ones instead)",
          (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull));
     if (!ok_of)
         return;
@@ -965,7 +972,9 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         fpc.hud_mask = (g_fg_hud_mask ? 1u : 0u) | (sw_hdr ? 2u : 0u) |
                        (g_fg_hud_extra ? 4u : 0u) | (g_fg_hud_always ? 16u : 0u) |
                        (g_fg_hdr ? 2048u : 0u) | 32768u; /* bit 15: #153's HUD rules in pass 7 (mvfg.comp ARC_HUD) */
-        const bool has_hud = (fpc.hud_mask & 1u) != 0u;
+        /* pass 7's HUD check feeds the resolve's HUD rules, which the exact masks (bit 12) replace, and the sharpening's
+         * HUD skip */
+        const bool has_hud = (fpc.hud_mask & 1u) != 0u && ((pc.flags & 4096u) == 0u || post_reads_hud());
         const uint32_t of_gx = (g_fsr3_fw[0] + 7u) / 8u, of_gy = (g_fsr3_fh[0] + 7u) / 8u;
 
         /* Group 1: MV snapshot+clear (720p) + OF luma L0 (270p) + OF keys clear (60x34) + HUD Pass 7 half_ 0 */
@@ -1120,11 +1129,15 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
             mvfg_uimask_check(cmd, seq, g_fg_set_resolve[r][0][target & 1u], sw_hdr, g_fg_hdr);
         pc.w = FSR3_OW;
         pc.h = FSR3_OH;
+        /* with the exact masks on (bit 12), the resolve built without the HUD rules */
+        const int res_main = (pc.flags & 4096u) && g_fsr3_exact_ok
+                                 ? (sw_hdr ? FSR3_P_FI_RESOLVE_SW_EXACT : FSR3_P_FI_RESOLVE_HW_EXACT)
+                                 : res_pass;
         for (uint32_t g = 0; g < gens; g++)
         {
             pc.t = (g == 0u) ? t0 : t1;
             pc.dir = g;
-            fsr3_dispatch_ex(cmd, res_pass, fsr3_fi_set((uint32_t)r, (uint32_t)curr_slot, g, target & 1u), pc,
+            fsr3_dispatch_ex(cmd, res_main, fsr3_fi_set((uint32_t)r, (uint32_t)curr_slot, g, target & 1u), pc,
                              (FSR3_OW + 7u) / 8u, (FSR3_OH + 7u) / 8u, 1u, g + 1u == gens);
         }
         if (uim && !g_gen_early)
